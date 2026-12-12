@@ -8,6 +8,8 @@ import androidx.lifecycle.viewModelScope
 import com.akay.core.data.ai.AI_PROVIDER_PRESETS
 import com.akay.core.data.ai.OpenRouterClient
 import com.akay.core.data.ai.OpenRouterModel
+import com.akay.core.data.ai.detectProviderForKey
+import com.akay.core.data.ai.pickBestModel
 import com.akay.core.data.ai.presetForId
 import com.akay.core.data.datastore.AxPreferences
 import com.akay.core.data.storage.AxStorage
@@ -310,7 +312,44 @@ class SettingsViewModel @Inject constructor(
     fun regenerateFingerprintIdentity() { viewModelScope.launch { preferences.regenerateFingerprintSeed() } }
 
     fun setAiApiKey(key: String) {
-        viewModelScope.launch { preferences.setOpenRouterApiKey(key) }
+        viewModelScope.launch {
+            preferences.setOpenRouterApiKey(key)
+            autoDetectAndSelectModel(key)
+        }
+    }
+
+    /**
+     * Paste a key and the app figures out the rest: the provider is detected from the key's
+     * prefix (nvapi- = NVIDIA, AIza = Gemini, sk-or- = OpenRouter, gsk_ = Groq, sk- = OpenAI),
+     * its models are fetched, and the fastest sensible chat model is selected automatically.
+     * No manual provider or model picking, and no slow giant model chosen by accident.
+     * Unrecognized keys are left alone so manual/custom setup still works.
+     */
+    private suspend fun autoDetectAndSelectModel(key: String) {
+        val preset = detectProviderForKey(key) ?: return
+        preferences.setAiProvider(preset.id)
+        preferences.setAiBaseUrl(preset.baseUrl)
+        _uiState.value = _uiState.value.copy(aiModelsLoading = true, aiModelsError = null)
+        val result = if (preset.filterToFree) {
+            openRouterClient.fetchFreeModels(key)
+        } else {
+            openRouterClient.fetchModels(key, preset.baseUrl)
+        }
+        result.fold(
+            onSuccess = { models ->
+                pickBestModel(preset.id, models)?.let { preferences.setAiModel(it) }
+                _uiState.value = _uiState.value.copy(aiModelsLoading = false, aiFreeModels = models)
+            },
+            onFailure = { e ->
+                // Even if listing models fails, pre-select the preferred fast model so the
+                // agent still works without the person having to choose anything.
+                pickBestModel(preset.id, emptyList())?.let { preferences.setAiModel(it) }
+                _uiState.value = _uiState.value.copy(
+                    aiModelsLoading = false,
+                    aiModelsError = e.message ?: "Failed to load models"
+                )
+            }
+        )
     }
 
     fun clearAiApiKey() {
@@ -353,6 +392,15 @@ class SettingsViewModel @Inject constructor(
                 openRouterClient.fetchFreeModels(key)
             } else {
                 openRouterClient.fetchModels(key, baseUrl)
+            }
+            // If the currently selected model is not one this key can actually use (stale
+            // pick from another provider, retired model, ...), auto-select the best fast
+            // model instead of leaving a broken selection in place.
+            result.getOrNull()?.let { models ->
+                val current = preferences.aiModel.first()
+                if (models.none { it.id == current }) {
+                    pickBestModel(provider, models)?.let { preferences.setAiModel(it) }
+                }
             }
             _uiState.value = result.fold(
                 onSuccess = { models -> _uiState.value.copy(aiModelsLoading = false, aiFreeModels = models) },
