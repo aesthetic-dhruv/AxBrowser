@@ -66,8 +66,8 @@ class OpenRouterClient @Inject constructor(
     // longer-timeout client here (rather than raising the global 30s everywhere) keeps ordinary
     // browsing snappy while giving slow model backends the room they actually need.
     private val okHttpClient: OkHttpClient = sharedOkHttpClient.newBuilder()
-        .connectTimeout(45, java.util.concurrent.TimeUnit.SECONDS)
-        .readTimeout(180, java.util.concurrent.TimeUnit.SECONDS)
+        .connectTimeout(30, java.util.concurrent.TimeUnit.SECONDS)
+        .readTimeout(60, java.util.concurrent.TimeUnit.SECONDS)
         .writeTimeout(60, java.util.concurrent.TimeUnit.SECONDS)
         .build()
 
@@ -89,6 +89,10 @@ class OpenRouterClient @Inject constructor(
                     put("model", model)
                     put("messages", messagesJson)
                     put("temperature", temperature)
+                    // Cap generation so reasoning models cannot think forever: without a cap
+                    // they can burn minutes (or the whole read timeout) before answering.
+                    // 2048 leaves room for their thinking plus one agent JSON action.
+                    put("max_tokens", 2048)
                 }.toString().toRequestBody(jsonMedia)
 
                 val request = Request.Builder()
@@ -205,7 +209,9 @@ class OpenRouterClient @Inject constructor(
                     (0 until data.length()).mapNotNull { i ->
                         val entry = data.opt(i)
                         val m = entry as? JSONObject ?: return@mapNotNull if (entry is String) OpenRouterModel(entry, entry, 0) else null
-                        val id = m.optString("id").ifBlank { m.optString("name") }
+                        // Gemini's OpenAI-compat list prefixes ids with "models/", but chat
+                        // completions want the bare id - normalize so both work.
+                        val id = m.optString("id").ifBlank { m.optString("name") }.removePrefix("models/")
                         if (id.isBlank()) return@mapNotNull null
                         OpenRouterModel(
                             id = id,
@@ -216,4 +222,35 @@ class OpenRouterClient @Inject constructor(
                 }
             }
         }
+
+    /**
+     * Try each model in [models] in order until one answers. A slow, overloaded or silent
+     * model no longer hangs the whole agent run: the call fails over to the next fast model
+     * automatically. Auth errors (401/403) stop the chain early since every model would
+     * fail the same way, and coroutine cancellation (the Stop button) is never swallowed.
+     */
+    suspend fun chatWithFallback(
+        apiKey: String,
+        models: List<String>,
+        messages: List<ChatTurn>,
+        temperature: Double = 0.4,
+        baseUrl: String = "https://openrouter.ai/api/v1",
+        onModelSwitch: ((from: String, to: String) -> Unit)? = null
+    ): Result<ChatCompletionResult> {
+        val chain = models.filter { it.isNotBlank() }.distinct()
+        if (chain.isEmpty()) {
+            return Result.failure(IllegalStateException("No model selected"))
+        }
+        var lastError: Throwable? = null
+        for ((index, model) in chain.withIndex()) {
+            if (index > 0) onModelSwitch?.invoke(chain[index - 1], model)
+            val result = chat(apiKey, model, messages, temperature, baseUrl)
+            if (result.isSuccess) return result
+            lastError = result.exceptionOrNull()
+            if (lastError is kotlinx.coroutines.CancellationException) throw lastError
+            val message = lastError?.message.orEmpty()
+            if (message.contains("HTTP 401") || message.contains("HTTP 403")) break
+        }
+        return Result.failure(lastError ?: IllegalStateException("All models failed"))
+    }
 }
