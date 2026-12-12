@@ -2,6 +2,8 @@ package com.akay.feature.browser.agent
 
 import com.akay.core.data.ai.ChatTurn
 import com.akay.core.data.ai.OpenRouterClient
+import com.akay.core.data.ai.modelChain
+import com.akay.core.data.ai.providerForBaseUrl
 import org.json.JSONObject
 
 sealed class AgentEvent {
@@ -26,6 +28,12 @@ class AgentEngine(
     private val tools: AgentToolExecutor,
     private val baseUrl: String = "https://openrouter.ai/api/v1"
 ) {
+    /** Selected model first, then this provider's fast fallbacks. If the selected model is
+     *  slow, overloaded or silent, the next one is tried automatically instead of the run
+     *  hanging for minutes on one model. */
+    private val fallbackChain: List<String> =
+        modelChain(providerForBaseUrl(baseUrl)?.id ?: "", model)
+
     private val systemPrompt = """
         You are AxBrowser's in-app AI agent. You control a real mobile web browser for the user,
         including its dev-console network log, page scraping, and raw JS execution.
@@ -387,7 +395,13 @@ class AgentEngine(
                     "You have 2 steps left. If you already have enough information to answer, call final_answer now with your best current findings instead of continuing to explore."
                 )
             }
-            val result = client.chat(apiKey, model, history, baseUrl = baseUrl)
+            val switchNotes = mutableListOf<String>()
+            val result = client.chatWithFallback(apiKey, fallbackChain, history, baseUrl = baseUrl) { from, to ->
+                switchNotes += "Model $from was slow or unavailable, switched to $to."
+            }
+            if (switchNotes.isNotEmpty()) {
+                onEvent(AgentEvent.ToolResult(switchNotes.joinToString("\n")))
+            }
             val chatResult = result.getOrElse {
                 // Surface the actual failure (HTTP status/body from OpenRouterClient, or the raw
                 // exception) instead of a generic "request failed" - this was the #1 confusing
@@ -413,7 +427,7 @@ class AgentEngine(
                     "user",
                     "Your last reply wasn't a single valid JSON object as instructed. Reply again with ONLY the JSON object described in the system prompt - no prose, no markdown fences."
                 )
-                val retryResult = client.chat(apiKey, model, history, baseUrl = baseUrl)
+                val retryResult = client.chatWithFallback(apiKey, fallbackChain, history, baseUrl = baseUrl)
                 val retryChatResult = retryResult.getOrElse {
                     val detail = it.message?.takeIf { m -> m.isNotBlank() } ?: it.toString()
                     onEvent(AgentEvent.Error("Model request failed on retry: $detail"))
