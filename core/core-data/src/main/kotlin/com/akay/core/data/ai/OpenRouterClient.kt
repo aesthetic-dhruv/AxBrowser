@@ -108,32 +108,34 @@ class OpenRouterClient @Inject constructor(
                 okHttpClient.newCall(request).await().use { response ->
                     val raw = response.body?.string().orEmpty()
                     if (!response.isSuccessful) {
-                        // Always surface something concrete: the API's own error message when it
-                        // parses as JSON, otherwise the raw body itself (truncated) - never just a
-                        // bare status code, since that alone rarely explains WHY it failed (bad key,
-                        // rate limit, model unavailable, moderation, invalid params, ...).
-                        val errMsg = runCatching { JSONObject(raw).optJSONObject("error")?.optString("message") }.getOrNull()
-                            ?.takeIf { it.isNotBlank() }
-                        val bodySnippet = raw.take(500).ifBlank { "(empty response body)" }
-                        error("Model API HTTP ${response.code}: ${errMsg ?: bodySnippet}")
+                        // Clean Hinglish message by status code - no raw JSON dump in the UI.
+                        error(
+                            when (response.code) {
+                                401, 403 -> "API key galat hai ya is model ka access nahi hai (HTTP ${response.code}). Settings me key check karo."
+                                404 -> "Ye model is key pe available nahi hai (HTTP 404). Dusra model try karo."
+                                429 -> "Limit khatm ho gayi ya server busy hai (HTTP 429). Thodi der baad try karo."
+                                500, 502, 503 -> "Model ka server abhi busy hai (HTTP ${response.code}). Thodi der baad try karo."
+                                else -> "Model API error (HTTP ${response.code}). Dobara try karo."
+                            }
+                        )
                     }
                     val json = runCatching { JSONObject(raw) }.getOrElse {
                         error("Model API returned a non-JSON response (HTTP ${response.code}): ${raw.take(500).ifBlank { "(empty body)" }}")
                     }
                     val choices = json.optJSONArray("choices")
                     if (choices == null || choices.length() == 0) {
-                        // Distinguish "no choices key at all" from "choices was empty" and show the
-                        // raw JSON either way - this used to just say "Empty response from model"
-                        // with no way to tell if it was a moderation block, a truncation, etc.
-                        val errInBody = json.optJSONObject("error")?.optString("message")?.takeIf { it.isNotBlank() }
-                        error(errInBody ?: "Model API returned no choices. Raw response: ${raw.take(500)}")
+                        error("Model ka jawab samajh nahi aaya. Dobara try karo.")
                     }
-                    val message = choices.getJSONObject(0).optJSONObject("message")
-                        ?: error("Model API response was missing a message object. Raw response: ${raw.take(500)}")
+                    val choice = choices.getJSONObject(0)
+                    val finishReason = choice.optString("finish_reason")
+                    if (finishReason.contains("content_filter") || finishReason.contains("PROHIBITED")) {
+                        error("Model ne ye content block kar diya (content filter). Koi dusri site ya dusra kaam try karo.")
+                    }
+                    val message = choice.optJSONObject("message")
+                        ?: error("Model ka jawab samajh nahi aaya. Dobara try karo.")
                     val content = message.optString("content").trim()
                     if (content.isBlank()) {
-                        val finishReason = choices.getJSONObject(0).optString("finish_reason").ifBlank { "unknown" }
-                        error("Model returned an empty message (finish_reason: $finishReason). Raw response: ${raw.take(500)}")
+                        error("Model ne khaali jawab diya. Dobara try karo.")
                     }
                     val usage = json.optJSONObject("usage")
                     ChatCompletionResult(
@@ -146,7 +148,8 @@ class OpenRouterClient @Inject constructor(
                 // Give network/IO failures (timeout, no connection, DNS, TLS, ...) a clearer label
                 // too, since okhttp exception messages alone (e.g. "timeout") are easy to misread as
                 // "the model" failing rather than the network call itself.
-                if (throwable.message?.startsWith("Model API") == true || throwable.message?.startsWith("Model returned") == true) {
+                val cleanPrefixes = listOf("Model ", "API key", "Ye model", "Limit khatm")
+                if (cleanPrefixes.any { throwable.message?.startsWith(it) == true }) {
                     throw throwable
                 }
                 val isTimeout = throwable is java.net.SocketTimeoutException
@@ -250,6 +253,9 @@ class OpenRouterClient @Inject constructor(
             if (lastError is kotlinx.coroutines.CancellationException) throw lastError
             val message = lastError?.message.orEmpty()
             if (message.contains("HTTP 401") || message.contains("HTTP 403")) break
+            // A content-filter block will hit every model of this provider the same way -
+            // fail fast with the clean message instead of burning the whole chain.
+            if (message.contains("content block")) break
         }
         return Result.failure(lastError ?: IllegalStateException("All models failed"))
     }
