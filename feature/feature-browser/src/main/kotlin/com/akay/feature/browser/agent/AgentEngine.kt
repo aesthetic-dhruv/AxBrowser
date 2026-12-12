@@ -327,6 +327,10 @@ class AgentEngine(
           export_dataset to hand the user ONE file. Never paste hundreds of rows into chat.
 
         - final_answer: {"text": "your final reply to the user, plain text"}
+        - Language: talk to the user in Hinglish by default - Hindi-English mix in Roman script,
+          the way the user talks (e.g. "Ho gaya, ye raha result"). Write "thought" and the
+          final_answer text in Hinglish unless the user clearly writes in another language,
+          then match their language.
 
         Every user message includes a line like "Current browser page: <url>" showing exactly what
         page is open right now. Use it directly:
